@@ -116,6 +116,8 @@ fn apply_preserves_equivalent_qualified_library_identity() {
             .definitions
             .insert(qualified_id.clone(), definition);
         managed_mut(&mut saved, "R1.R").lib_id = qualified_id.clone();
+        // The second instance uses the same source but has its own library association.
+        let second = managed(&saved, "R2.R").clone();
         let saved = SchDocument::from_kicad_sch(&saved.pages[0].to_kicad_sch()).unwrap();
         let plan = plan_reconciliation(Some(&saved), &netlist, "Linked.kicad_sch").unwrap();
         assert!(plan.inspection_after().analysis.is_equivalent());
@@ -126,6 +128,13 @@ fn apply_preserves_equivalent_qualified_library_identity() {
         assert_eq!(symbol.at, original_symbol.at);
         assert_eq!(symbol.rotation, original_symbol.rotation);
         assert_eq!(symbol.pins, original_symbol.pins);
+        let other = managed(&applied, "R2.R");
+        assert_eq!(other.lib_id, second.lib_id);
+        assert_eq!(other.library_key(), second.library_key());
+        assert_eq!(
+            applied.pages[0].library.definitions[other.library_key()],
+            original.pages[0].library.definitions[second.library_key()]
+        );
         let reapplied = plan_reconciliation(Some(&applied), &netlist, "Linked.kicad_sch")
             .unwrap()
             .apply(Some(&applied))
@@ -356,12 +365,14 @@ fn explicit_library_replacement_is_not_mistaken_for_a_cache_rename() {
     let base_id = managed(&saved, "R1.R").lib_id.clone();
     let base = saved.pages[0].library.definitions[&base_id].clone();
     let alias = with_name(&base, "Native_1");
-    managed_mut(&mut saved, "R1.R").lib_name = Some(alias.lib_id.clone());
+    let manual = managed_mut(&mut saved, "R1.R");
+    manual.lib_id = format!("Manual:{base_id}");
+    manual.lib_name = Some(alias.lib_id.clone());
     saved.pages[0]
         .library
         .definitions
         .insert(alias.lib_id.clone(), alias);
-    let replacement = with_name(&base, "Other:Resistor");
+    let replacement = base.renamed(&format!("Other:{base_id}")).unwrap();
     netlist
         .instances
         .values_mut()
@@ -376,7 +387,7 @@ fn explicit_library_replacement_is_not_mistaken_for_a_cache_rename() {
         .unwrap()
         .apply(Some(&saved))
         .unwrap();
-    assert_eq!(managed(&applied, "R1.R").lib_id, "Other:Resistor");
+    assert_eq!(managed(&applied, "R1.R").lib_id, replacement.lib_id);
     assert_eq!(managed(&applied, "R2.R").lib_id, base_id);
     assert!(
         plan_reconciliation(Some(&applied), &netlist, "Alias.kicad_sch")
