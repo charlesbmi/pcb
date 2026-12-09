@@ -1,16 +1,22 @@
 //! Project-local library of evaluated Zener symbols. A materialized library
 //! also works for split/inherited definitions and needs no dependency cache
 //! paths in the persisted KiCad project.
-use std::{collections::{BTreeMap, HashMap}, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+};
 
 use anyhow::{Context, Result, bail};
 use pcb_kicad_sch::{SchDocument, SchItem, SymbolDefinition};
 use pcb_sch::{AttributeValue, InstanceKind, Schematic};
-use pcb_sexpr::{Sexpr, formatter::{FormatMode, format_tree}};
+use pcb_sexpr::{
+    Sexpr,
+    formatter::{FormatMode, format_tree},
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::{PendingWrite, read_project_file, project_schematic_path};
+use super::{PendingWrite, project_schematic_path, read_project_file};
 
 const NICKNAME: &str = "ZenerGenerated";
 const FILE: &str = "zener-generated.kicad_sym";
@@ -73,6 +79,11 @@ impl SymbolLibrary {
     }
 
     fn signature_value(&mut self, value: &mut Value, symbols: &HashMap<String, String>) -> Result<()> {
+        if value.get("Net").and_then(|net| net.get("kind")).and_then(Value::as_str)
+            == Some("NotConnected")
+        {
+            return Ok(());
+        }
         if let Some(properties) = value.get_mut("Net")
             .and_then(|net| net.get_mut("properties")).and_then(Value::as_object_mut)
         {
@@ -103,10 +114,17 @@ impl SymbolLibrary {
         }
         // Stable across checkout locations and source edits; inline definitions
         // without provenance are content-addressed instead.
-        let identity = match source {
+        let mut identity = match source {
             Some(uri) => format!("source\0{uri}\0{}", definition.lib_id),
             None => format!("inline\0{}", format_tree(&definition.sexpr, FormatMode::Normal)),
         };
+        // A net symbol is a creation preference, not managed identity. When
+        // its definition changes, retain the old library entry for placed
+        // power symbols rather than invalidating their existing caches.
+        if definition.sexpr.find_list("power").is_some() {
+            identity.push('\0');
+            identity.push_str(&format_tree(&definition.sexpr, FormatMode::Normal));
+        }
         let digest = hex::encode(Sha256::digest(identity.as_bytes()));
         let name = format!("{}__{}", definition.lib_id, &digest[..16]);
         let plain = definition.renamed(&name)?;
@@ -220,4 +238,45 @@ fn field<'a>(node: &'a Sexpr, name: &str) -> Option<&'a str> {
 
 fn entry_field<'a>(entry: &'a [Sexpr], name: &str) -> Option<&'a str> {
     pcb_sexpr::find_child_list(entry, name)?.get(1)?.as_atom()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_distinguish_sources_and_remain_stable_for_component_updates() {
+        let a = r#"(symbol "Part" (symbol "Part_1_1"))"#;
+        let b = r#"(symbol "Part" (symbol "Part_1_1" (pin passive line (at 0 0 0)
+            (length 0) (name "P") (number "1"))))"#;
+        let first = "package://example/a.kicad_sym";
+        let second = "package://example/b.kicad_sym";
+        let mut lib = SymbolLibrary::default();
+        let first_raw = lib.qualify(a, Some(first)).unwrap();
+        let second_raw = lib.qualify(a, Some(second)).unwrap();
+        let id = |raw: &str| SymbolDefinition::from_kicad_symbol_sexpr(raw).unwrap().lib_id;
+        assert_ne!(id(&first_raw), id(&second_raw));
+        assert!(lib.qualify(b, Some(first)).is_err());
+
+        let mut updated = SymbolLibrary::default();
+        assert_eq!(id(&updated.qualify(b, Some(first)).unwrap()), id(&first_raw));
+        assert_eq!(lib.qualify(a, Some(first)).unwrap(), first_raw);
+    }
+
+    #[test]
+    fn refuses_to_replace_unrelated_generated_library_or_nickname() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lib = SymbolLibrary::default();
+        lib.qualify(r#"(symbol "Part" (symbol "Part_1_1"))"#, None).unwrap();
+        let file = dir.path().join(FILE);
+        let table = dir.path().join("sym-lib-table");
+        std::fs::write(&file, "(kicad_symbol_lib (generator user))").unwrap();
+        assert!(lib.pending_writes(dir.path(), &SchDocument::default()).is_err());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&table, r#"(sym_lib_table (version 7)
+          (lib (name "ZenerGenerated") (type "KiCad") (uri "user.kicad_sym")))"#).unwrap();
+        assert!(lib.pending_writes(dir.path(), &SchDocument::default()).is_err());
+        assert!(!file.exists());
+        assert!(std::fs::read_to_string(table).unwrap().contains("user.kicad_sym"));
+    }
 }
