@@ -78,6 +78,63 @@ fn cache_alias_lookup_is_distinct_from_library_identity() {
 }
 
 #[test]
+fn apply_preserves_equivalent_qualified_library_identity() {
+    let netlist = common::compile_fixture("analysis", "simple.zen");
+    let original = plan_reconciliation(None, &netlist, "Linked.kicad_sch")
+        .unwrap()
+        .apply(None)
+        .unwrap();
+    let original_symbol = managed(&original, "R1.R");
+    let base_id = &original_symbol.lib_id;
+    assert!(!base_id.contains(':'));
+    let qualified_id = format!("Project:{base_id}");
+
+    for exact in [true, false] {
+        let mut saved = original.clone();
+        let mut definition = saved.pages[0].library.definitions[base_id]
+            .renamed(&qualified_id)
+            .unwrap();
+        if !exact {
+            // The same name in a different library need not mean the same symbol.
+            let section = Arc::make_mut(&mut definition.sexpr)
+                .as_list_mut()
+                .unwrap()
+                .iter_mut()
+                .filter_map(Sexpr::as_list_mut)
+                .find(|items| items.first().and_then(Sexpr::as_sym) == Some("symbol"))
+                .unwrap();
+            section.push(
+                pcb_sexpr::parse(
+                    r#"(circle (center 0 0) (radius 3.81)
+                    (stroke (width 0.254) (type default)) (fill (type none)))"#,
+                )
+                .unwrap(),
+            );
+        }
+        saved.pages[0]
+            .library
+            .definitions
+            .insert(qualified_id.clone(), definition);
+        managed_mut(&mut saved, "R1.R").lib_id = qualified_id.clone();
+        let saved = SchDocument::from_kicad_sch(&saved.pages[0].to_kicad_sch()).unwrap();
+        let plan = plan_reconciliation(Some(&saved), &netlist, "Linked.kicad_sch").unwrap();
+        assert!(plan.inspection_after().analysis.is_equivalent());
+        let applied = plan.apply(Some(&saved)).unwrap();
+        let symbol = managed(&applied, "R1.R");
+        assert_eq!(&symbol.lib_id, if exact { &qualified_id } else { base_id });
+        assert_eq!(symbol.id, original_symbol.id);
+        assert_eq!(symbol.at, original_symbol.at);
+        assert_eq!(symbol.rotation, original_symbol.rotation);
+        assert_eq!(symbol.pins, original_symbol.pins);
+        let reapplied = plan_reconciliation(Some(&applied), &netlist, "Linked.kicad_sch")
+            .unwrap()
+            .apply(Some(&applied))
+            .unwrap();
+        assert_eq!(reapplied, applied);
+    }
+}
+
+#[test]
 fn save_apply_reopen_preserves_distinct_native_alias_presentation() {
     let mut netlist = common::compile_fixture("analysis", "simple.zen");
     for instance in netlist.instances.values_mut() {
