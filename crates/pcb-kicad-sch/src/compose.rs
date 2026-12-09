@@ -485,7 +485,12 @@ fn project_component_slot(
             .get(selected.symbol.library_key())
     {
         let qualified = definition.renamed(&selected.symbol.lib_id)?;
-        (cached.renamed(&qualified.lib_id)? == qualified).then_some(qualified)
+        // An unusable native cache must not prevent applying the source symbol.
+        cached
+            .renamed(&qualified.lib_id)
+            .ok()
+            .filter(|cached| cached == &qualified)
+            .map(|_| qualified)
     } else {
         None
     };
