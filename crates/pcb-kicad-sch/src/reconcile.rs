@@ -6,13 +6,16 @@ use anyhow::{Context, Result, bail};
 use pcb_sch::Schematic;
 
 use crate::{
-    SchDocument, SchPage,
+    SchDocument, SchPage, SymbolDefinition,
     analysis::{
         ConnectivityInspection, SchematicIssueKey, ensure_issues_resolved, ensure_no_new_issues,
         inspect_schematic,
     },
     component_slots, compose,
 };
+
+pub(crate) type SymbolLinker<'a> =
+    dyn FnMut(&SymbolDefinition, Option<&str>) -> Result<SymbolDefinition> + 'a;
 
 /// One exact, reversible change to the typed schematic document.
 #[derive(Debug, Clone, PartialEq)]
@@ -202,6 +205,20 @@ pub fn plan_reconciliation(
     netlist: &Schematic,
     root_file_name: &str,
 ) -> Result<ReconciliationPlan> {
+    plan_reconciliation_with_symbol_links(document, netlist, root_file_name, |definition, _| {
+        Ok(definition.clone())
+    })
+}
+
+/// Build a reconciliation plan with an optional external identity for each bare
+/// symbol. The linker receives evaluated definitions after explicit and manual
+/// component associations have been considered. Callers own their persistence.
+pub fn plan_reconciliation_with_symbol_links(
+    document: Option<&SchDocument>,
+    netlist: &Schematic,
+    root_file_name: &str,
+    mut link_symbol: impl FnMut(&SymbolDefinition, Option<&str>) -> Result<SymbolDefinition>,
+) -> Result<ReconciliationPlan> {
     component_slots::validate_symbol_library_versions(netlist)?;
     let initial_inspection = match document {
         None => InitialInspection::NoDocument,
@@ -219,6 +236,7 @@ pub fn plan_reconciliation(
         None,
         None,
         initial_inspection,
+        &mut link_symbol,
     )
 }
 
@@ -237,6 +255,7 @@ pub fn reconcile_read_only(
         None,
         None,
         inspection.as_ref(),
+        &mut |definition, _| Ok(definition.clone()),
     )
 }
 
@@ -326,6 +345,7 @@ fn plan_repairs_impl(
         Some(&selected_issue_keys),
         placement_page_id,
         InitialInspection::Available(inspection.clone()),
+        &mut |definition, _| Ok(definition.clone()),
     )
 }
 
@@ -336,6 +356,7 @@ fn build_plan(
     issue_selection: Option<&BTreeSet<SchematicIssueKey>>,
     placement_page_id: Option<&str>,
     initial_inspection: InitialInspection,
+    link_symbol: &mut SymbolLinker<'_>,
 ) -> Result<ReconciliationPlan> {
     let inspection_before = match &initial_inspection {
         InitialInspection::Available(inspection) => Some(inspection),
@@ -348,6 +369,7 @@ fn build_plan(
         issue_selection,
         placement_page_id,
         inspection_before,
+        link_symbol,
     )?;
     if let Some(selected_keys) = issue_selection {
         let before = inspection_before

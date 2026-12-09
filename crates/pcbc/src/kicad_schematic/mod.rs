@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use pcb_kicad_sch::{
     SchDocument, analysis::inspect_schematic, off_page_warnings, patch_page_source,
-    reconcile::plan_reconciliation, sync_sheet_placements,
+    reconcile::plan_reconciliation_with_symbol_links, sync_sheet_placements,
 };
 
 mod project;
@@ -49,7 +49,6 @@ pub fn apply_linked_schematic(netlist: &Schematic) -> Result<Option<SchematicApp
     };
     let name = schematic_name(netlist)?;
     let files = layout_utils::resolve_kicad_files(&directory, &name)?;
-    let (linked_netlist, library) = SymbolLibrary::prepare(netlist)?;
     let result = if files.kicad_pro.is_file() {
         // KiCad pairs a root schematic only with the same-stem project.
         let project_file = files.rename(files.name())?.kicad_pro;
@@ -58,29 +57,31 @@ pub fn apply_linked_schematic(netlist: &Schematic) -> Result<Option<SchematicApp
             .iter()
             .any(|root| root.is_file())
         {
-            apply_existing(KicadProject::load(&project_file)?, &linked_netlist, &library)?
+            apply_existing(KicadProject::load(&project_file)?, netlist)?
         } else {
-            initialize_project(project_file, &name, &linked_netlist, &library)?
+            initialize_project(project_file, &name, netlist)?
         }
     } else {
-        initialize_project(files.kicad_pro, &name, &linked_netlist, &library)?
+        initialize_project(files.kicad_pro, &name, netlist)?
     };
     layout_utils::write_footprint_library_table(&directory, netlist)?;
     Ok(Some(result))
 }
 
-fn apply_existing(
-    mut project: KicadProject,
-    netlist: &Schematic,
-    library: &SymbolLibrary,
-) -> Result<SchematicApplyResult> {
+fn apply_existing(mut project: KicadProject, netlist: &Schematic) -> Result<SchematicApplyResult> {
     let root_schematic = project
         .root_schematics
         .first()
         .cloned()
         .context("linked KiCad project has no root schematic")?;
     // The root filename only names the root page of a newly created document.
-    let plan = plan_reconciliation(Some(&project.document), netlist, "")?;
+    let mut library = SymbolLibrary::default();
+    let plan = plan_reconciliation_with_symbol_links(
+        Some(&project.document),
+        netlist,
+        "",
+        |definition, source| library.qualify(definition, source),
+    )?;
 
     // Semantic equality is the no-op boundary. Do not run a parsed KiCad file
     // through our serializer merely because its valid item ordering or
@@ -154,12 +155,9 @@ fn apply_existing(
     writes.extend(library.pending_writes(&project.directory, &desired)?);
     let changed = !writes.is_empty();
     if changed {
-        commit_and_verify(
-            &writes,
-            &project.project_file,
-            netlist,
-            "schematic apply failed",
-        )?;
+        commit_and_verify(&writes, "schematic apply failed", || {
+            verify_project(&project.project_file, netlist, &library)
+        })?;
     }
 
     Ok(SchematicApplyResult {
@@ -187,9 +185,8 @@ struct PendingWrite {
 /// no prior source) in reverse order.
 fn commit_and_verify(
     writes: &[PendingWrite],
-    project_file: &Path,
-    netlist: &Schematic,
     context: &str,
+    verify: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let mut written = 0;
     let result = writes
@@ -202,7 +199,7 @@ fn commit_and_verify(
             written += 1;
             Ok(())
         })
-        .and_then(|()| verify_project(project_file, netlist));
+        .and_then(|()| verify());
     let Err(error) = result else {
         return Ok(());
     };
@@ -216,7 +213,6 @@ fn initialize_project(
     project_file: PathBuf,
     schematic_name: &str,
     netlist: &Schematic,
-    library: &SymbolLibrary,
 ) -> Result<SchematicApplyResult> {
     let directory = project_file
         .parent()
@@ -233,7 +229,11 @@ fn initialize_project(
         .file_name()
         .and_then(|name| name.to_str())
         .context("generated schematic filename is not UTF-8")?;
-    let plan = plan_reconciliation(None, netlist, file_name)?;
+    let mut library = SymbolLibrary::default();
+    let plan =
+        plan_reconciliation_with_symbol_links(None, netlist, file_name, |definition, source| {
+            library.qualify(definition, source)
+        })?;
     let document = plan.apply(None)?;
     let schematic_files = desired_file_paths(&directory, &document)?;
     // Planning already rejected pages that share a file name.
@@ -285,9 +285,8 @@ fn initialize_project(
     writes.extend(library.pending_writes(&directory, &document)?);
     commit_and_verify(
         &writes,
-        &project_file,
-        netlist,
         "failed to create verified KiCad schematic project",
+        || verify_project(&project_file, netlist, &library),
     )?;
 
     Ok(SchematicApplyResult {
@@ -337,7 +336,7 @@ fn project_with_root_schematic(source: &str, name: &str, file_name: &str) -> Res
     Ok(source)
 }
 
-fn verify_project(project_file: &Path, netlist: &Schematic) -> Result<()> {
+fn verify_project(project_file: &Path, netlist: &Schematic, library: &SymbolLibrary) -> Result<()> {
     let reloaded = KicadProject::load(project_file)?;
     let analysis = inspect_schematic(&reloaded.document, netlist)?.analysis;
     if !analysis.is_equivalent() {
@@ -345,6 +344,12 @@ fn verify_project(project_file: &Path, netlist: &Schematic) -> Result<()> {
             "reloaded schematic is not netlist-equivalent: {:#?}",
             analysis.issues()
         );
+    }
+    if !library
+        .pending_writes(&reloaded.directory, &reloaded.document)?
+        .is_empty()
+    {
+        bail!("reloaded project symbol library does not match the planned definitions");
     }
     Ok(())
 }
@@ -399,6 +404,90 @@ fn write_atomically(path: &Path, content: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn generated_placement() -> (SymbolLibrary, SchDocument) {
+        let part = pcb_kicad_sch::SymbolDefinition::from_kicad_symbol_sexpr(
+            r#"(symbol "Part" (symbol "Part_1_1"))"#,
+        )
+        .unwrap();
+        let mut library = SymbolLibrary::default();
+        let id = library.qualify(&part, None).unwrap().lib_id;
+        let document = SchDocument::from_kicad_sch(&format!(
+            r#"(kicad_sch (version 20260306) (uuid "root")
+                (symbol (lib_id "{id}") (at 0 0 0) (unit 1) (uuid "placed")))"#
+        ))
+        .unwrap();
+        (library, document)
+    }
+
+    #[test]
+    fn generated_library_writes_roll_back_on_write_or_verification_failure() {
+        let library_source = "(kicad_symbol_lib (generator zener_generated_symbol_library))";
+        let table_source = "(sym_lib_table (version 7))";
+        for fail_write in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let library = directory.path().join("zener-generated.kicad_sym");
+            let table = directory.path().join("sym-lib-table");
+            fs::write(&library, library_source).unwrap();
+            if !fail_write {
+                fs::write(&table, table_source).unwrap();
+            }
+            let (symbol_library, document) = generated_placement();
+            let writes = symbol_library
+                .pending_writes(directory.path(), &document)
+                .unwrap();
+            assert_eq!(
+                writes.iter().map(|write| &write.path).collect::<Vec<_>>(),
+                [&library, &table]
+            );
+            if fail_write {
+                // Simulate a table path becoming unwritable after preflight.
+                fs::create_dir(&table).unwrap();
+            }
+            let error = commit_and_verify(&writes, "symbol library update", || {
+                assert!(!fail_write);
+                assert_ne!(fs::read_to_string(&library).unwrap(), library_source);
+                assert_ne!(fs::read_to_string(&table).unwrap(), table_source);
+                bail!("injected verification failure")
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("restored original files"));
+            assert_eq!(fs::read_to_string(library).unwrap(), library_source);
+            if fail_write {
+                assert!(table.is_dir());
+            } else {
+                assert_eq!(fs::read_to_string(table).unwrap(), table_source);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symbol_library_writes_reject_paths_outside_the_project() {
+        let external = tempfile::NamedTempFile::new().unwrap();
+        let library_source = "(kicad_symbol_lib (generator zener_generated_symbol_library))";
+        for name in ["sym-lib-table", "zener-generated.kicad_sym"] {
+            let directory = tempfile::tempdir().unwrap();
+            if name == "sym-lib-table" {
+                fs::write(
+                    directory.path().join("zener-generated.kicad_sym"),
+                    library_source,
+                )
+                .unwrap();
+            }
+            std::os::unix::fs::symlink(external.path(), directory.path().join(name)).unwrap();
+            let (symbol_library, document) = generated_placement();
+            let result = symbol_library.pending_writes(directory.path(), &document);
+            assert!(
+                result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("outside project directory")
+            );
+            assert!(fs::read(external.path()).unwrap().is_empty());
+        }
+    }
+
     #[test]
     fn failed_apply_restores_deleted_files_and_earlier_writes() {
         for fail_write in [false, true] {
@@ -432,8 +521,10 @@ mod tests {
                     next: Some("cannot write".to_string()),
                 });
             }
-            let error = commit_and_verify(&writes, &project, &Schematic::default(), "test apply")
-                .unwrap_err();
+            let error = commit_and_verify(&writes, "test apply", || {
+                verify_project(&project, &Schematic::default(), &SymbolLibrary::default())
+            })
+            .unwrap_err();
             assert!(error.to_string().contains("restored original files"));
             assert_eq!(fs::read_to_string(&child).unwrap(), "original child\n");
             assert_eq!(fs::read_to_string(&project).unwrap(), "{}\n");

@@ -7,7 +7,7 @@ use pcb_kicad_sch::{
     SchPage, Symbol, SymbolDefinition, Wire,
     analysis::{SchematicIssue, inspect_schematic},
     parse_kicad_sch_page, plan_connectivity_repair,
-    reconcile::plan_repairs,
+    reconcile::{plan_reconciliation, plan_repairs},
 };
 use pcb_sch::{ATTR_SCHEMATIC_PATH, ATTR_SYMBOL_FORMAT_VERSION, AttributeValue};
 use pcb_sexpr::Sexpr;
@@ -816,47 +816,417 @@ fn creates_a_verified_project_and_then_makes_no_changes() {
     ));
 }
 
-
 #[test]
 fn apply_creates_portable_symbol_library_and_preserves_user_entries() {
     let workspace = tempfile::tempdir().unwrap();
     let directory = workspace.path().join("hardware");
     fs::create_dir_all(&directory).unwrap();
     let table = directory.join("sym-lib-table");
-    fs::write(&table, r#"(sym_lib_table (version 7)
+    let user_source = r#"(sym_lib_table (version 7)
+      ; retain the user's table formatting
       (lib (name "User") (type "KiCad") (uri "${KIPRJMOD}/user.kicad_sym")
-           (options "") (descr "user-owned")))"#).unwrap();
+           (options "") (descr "user-owned"))
+)"#;
+    fs::write(&table, user_source).unwrap();
     let netlist = linked_fixture_from(&directory, "net_symbols.zen");
     let created = apply_linked_schematic(&netlist).unwrap().unwrap();
     let project = KicadProject::load(&created.project_file).unwrap();
     let source = fs::read_to_string(directory.join("zener-generated.kicad_sym")).unwrap();
     let library = pcb_sexpr::parse(&source).unwrap();
     let table_before = fs::read_to_string(&table).unwrap();
-    assert!(table_before.contains("user-owned"));
+    assert!(table_before.starts_with(user_source.strip_suffix(')').unwrap()));
     assert!(table_before.contains("${KIPRJMOD}/zener-generated.kicad_sym"));
     assert!(!table_before.contains(workspace.path().to_str().unwrap()));
     let mut saw_power = false;
     for page in &project.document.pages {
         for item in &page.items {
-            let SchItem::Symbol(symbol) = item else { continue };
+            let SchItem::Symbol(symbol) = item else {
+                continue;
+            };
             let name = symbol.lib_id.strip_prefix("ZenerGenerated:").unwrap();
             saw_power |= symbol.field_value("Path").is_none();
             let cached = &page.library.definitions[symbol.library_key()];
-            let entry = library.find_all_lists("symbol").into_iter()
-                .find(|items| items.get(1).and_then(Sexpr::as_atom) == Some(name)).unwrap();
-            assert_eq!(cached.renamed(name).unwrap().sexpr.as_ref(), &Sexpr::list(entry.to_vec()));
+            let entry = library
+                .find_all_lists("symbol")
+                .into_iter()
+                .find(|items| items.get(1).and_then(Sexpr::as_atom) == Some(name))
+                .unwrap();
+            let external =
+                SymbolDefinition::from_kicad_symbol_sexpr(&pcb_sexpr::formatter::format_tree(
+                    &Sexpr::list(entry.to_vec()),
+                    pcb_sexpr::formatter::FormatMode::Normal,
+                ))
+                .unwrap();
+            assert!(
+                cached.renamed(name).unwrap() == external,
+                "{name} differs from the cache"
+            );
         }
     }
     assert!(saw_power);
     let repeated = apply_linked_schematic(&netlist).unwrap().unwrap();
     assert!(!repeated.changed);
     assert_eq!(fs::read_to_string(&table).unwrap(), table_before);
-    assert_eq!(fs::read_to_string(directory.join("zener-generated.kicad_sym")).unwrap(), source);
+    assert_eq!(
+        fs::read_to_string(directory.join("zener-generated.kicad_sym")).unwrap(),
+        source
+    );
 
     // A missing generated library is repaired even if the schematic is equivalent.
     fs::remove_file(directory.join("zener-generated.kicad_sym")).unwrap();
     assert!(apply_linked_schematic(&netlist).unwrap().unwrap().changed);
-    assert_eq!(fs::read_to_string(directory.join("zener-generated.kicad_sym")).unwrap(), source);
+    assert_eq!(
+        fs::read_to_string(directory.join("zener-generated.kicad_sym")).unwrap(),
+        source
+    );
+
+    fs::remove_file(&table).unwrap();
+    assert!(apply_linked_schematic(&netlist).unwrap().unwrap().changed);
+    let repaired_table = fs::read_to_string(&table).unwrap();
+    assert!(repaired_table.contains("${KIPRJMOD}/zener-generated.kicad_sym"));
+    assert!(!apply_linked_schematic(&netlist).unwrap().unwrap().changed);
+}
+
+#[test]
+fn apply_selects_explicit_manual_and_generated_links_per_component() {
+    let workspace = tempfile::tempdir().unwrap();
+    let directory = workspace.path().join("hardware");
+    fs::create_dir_all(&directory).unwrap();
+    let mut netlist = linked_fixture(&directory);
+    let file_name = "Simple.kicad_sch";
+    let mut document = plan_reconciliation(None, &netlist, file_name)
+        .unwrap()
+        .apply(None)
+        .unwrap();
+    let page = &mut document.pages[0];
+    let r1 = page
+        .items
+        .iter_mut()
+        .find_map(|item| match item {
+            SchItem::Symbol(symbol) if symbol.field_value("Path") == Some("R1.R") => Some(symbol),
+            _ => None,
+        })
+        .unwrap();
+    let bare_id = r1.lib_id.clone();
+    let manual_id = format!("Manual:{bare_id}");
+    r1.lib_id.clone_from(&manual_id);
+    let manual = page.library.definitions[&bare_id]
+        .renamed(&manual_id)
+        .unwrap();
+    page.library.definitions.insert(manual_id.clone(), manual);
+    fs::write(directory.join("Simple.kicad_pro"), "{}\n").unwrap();
+    fs::write(directory.join(file_name), page.to_kicad_sch()).unwrap();
+
+    let applied = apply_linked_schematic(&netlist).unwrap().unwrap();
+    let project = KicadProject::load(&applied.project_file).unwrap();
+    let page = &project.document.pages[0];
+    let find_component = |page: &SchPage, path| {
+        page.items
+            .iter()
+            .find_map(|item| match item {
+                SchItem::Symbol(symbol) if symbol.field_value("Path") == Some(path) => {
+                    Some(symbol.clone())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let r1_before = find_component(&as_written(&document.pages[0]), "R1.R");
+    let r1 = find_component(page, "R1.R");
+    let r2 = find_component(page, "R2.R");
+    assert_eq!(r1.lib_id, manual_id);
+    assert_eq!(
+        (r1.id, r1.at, r1.rotation, r1.pins),
+        (
+            r1_before.id,
+            r1_before.at,
+            r1_before.rotation,
+            r1_before.pins
+        )
+    );
+    assert!(r2.lib_id.starts_with("ZenerGenerated:"));
+    let source = fs::read_to_string(directory.join("zener-generated.kicad_sym")).unwrap();
+    let library = pcb_sexpr::parse(&source).unwrap();
+    assert_eq!(library.find_all_lists("symbol").len(), 1);
+    assert!(!apply_linked_schematic(&netlist).unwrap().unwrap().changed);
+    assert!(
+        plan_reconciliation(Some(&project.document), &netlist, file_name)
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut broken = project.document.clone();
+    let r2_broken = broken.pages[0]
+        .items
+        .iter_mut()
+        .find_map(|item| match item {
+            SchItem::Symbol(symbol) if symbol.field_value("Path") == Some("R2.R") => Some(symbol),
+            _ => None,
+        })
+        .unwrap();
+    r2_broken.id = "stale-r2-id".to_owned();
+    let inspection = inspect_schematic(&broken, &netlist).unwrap();
+    let key = inspection
+        .issues
+        .iter()
+        .find(|issue| {
+            matches!(&issue.issue, SchematicIssue::MismatchedSymbolId { slot, .. }
+            if slot.component_path() == "R2.R")
+        })
+        .unwrap()
+        .key
+        .clone();
+    let repaired = plan_repairs(&broken, &netlist, &inspection, BTreeSet::from([key]))
+        .unwrap()
+        .apply(Some(&broken))
+        .unwrap();
+    assert_eq!(find_component(&repaired.pages[0], "R2.R").lib_id, r2.lib_id);
+
+    let explicit_id = format!("Explicit:{bare_id}");
+    for instance in netlist.instances.values_mut() {
+        if let Some(AttributeValue::String(raw)) = instance.attributes.get_mut("__symbol_value") {
+            let definition = SymbolDefinition::from_kicad_symbol_sexpr(raw)
+                .unwrap()
+                .renamed(&explicit_id)
+                .unwrap();
+            *raw = pcb_sexpr::formatter::format_tree(
+                &definition.sexpr,
+                pcb_sexpr::formatter::FormatMode::Normal,
+            );
+        }
+    }
+    let updated = apply_linked_schematic(&netlist).unwrap().unwrap();
+    let project = KicadProject::load(&updated.project_file).unwrap();
+    for path in ["R1.R", "R2.R"] {
+        assert_eq!(
+            find_component(&project.document.pages[0], path).lib_id,
+            explicit_id
+        );
+    }
+}
+
+#[test]
+fn apply_leaves_a_user_owned_generated_nickname_alone_until_it_needs_its_own() {
+    let workspace = tempfile::tempdir().unwrap();
+    let directory = workspace.path().join("hardware");
+    fs::create_dir_all(&directory).unwrap();
+    let netlist = linked_fixture(&directory);
+    let mut explicit = netlist.clone();
+    let mut manual = None;
+    for instance in explicit.instances.values_mut() {
+        if let Some(AttributeValue::String(raw)) = instance.attributes.get_mut("__symbol_value") {
+            let definition = SymbolDefinition::from_kicad_symbol_sexpr(raw).unwrap();
+            let qualified = definition
+                .renamed(&format!("ZenerGenerated:{}", definition.lib_id))
+                .unwrap();
+            *raw = pcb_sexpr::formatter::format_tree(
+                &qualified.sexpr,
+                pcb_sexpr::formatter::FormatMode::Normal,
+            );
+            manual = Some((definition, qualified.lib_id));
+        }
+    }
+    let (bare, manual_id) = manual.unwrap();
+    let user_table = r#"(sym_lib_table (version 7)
+      (lib (name "ZenerGenerated") (type "KiCad") (uri "${KIPRJMOD}/manual.kicad_sym")
+           (options "") (descr "")))"#;
+    let manual_source = format!(
+        "(kicad_symbol_lib (version 20251024) (generator user) {})",
+        pcb_sexpr::formatter::format_tree(&bare.sexpr, pcb_sexpr::formatter::FormatMode::Normal)
+    );
+    fs::write(directory.join("manual.kicad_sym"), &manual_source).unwrap();
+    fs::write(directory.join("sym-lib-table"), user_table).unwrap();
+    let reserved_file = directory.join("zener-generated.kicad_sym");
+    fs::write(&reserved_file, &manual_source).unwrap();
+
+    // Explicit links and equivalent manual links both belong to the existing
+    // external library, even when its nickname matches the generated one.
+    let created = apply_linked_schematic(&explicit).unwrap().unwrap();
+    assert!(!apply_linked_schematic(&netlist).unwrap().unwrap().changed);
+    assert_eq!(fs::read_to_string(&reserved_file).unwrap(), manual_source);
+    assert_eq!(
+        fs::read_to_string(directory.join("sym-lib-table")).unwrap(),
+        user_table
+    );
+
+    let mut project = KicadProject::load(&created.project_file).unwrap();
+    let page = &mut project.document.pages[0];
+    assert!(
+        page.items
+            .iter()
+            .any(|item| matches!(item, SchItem::Symbol(symbol)
+        if symbol.field_value("Path") == Some("R1.R") && symbol.lib_id == manual_id))
+    );
+    for item in &mut page.items {
+        if let SchItem::Symbol(symbol) = item
+            && symbol.field_value("Path") == Some("R2.R")
+        {
+            symbol.lib_id.clone_from(&bare.lib_id);
+        }
+    }
+    page.library.definitions.insert(bare.lib_id.clone(), bare);
+    let before = page.to_kicad_sch();
+    fs::write(&created.root_schematic, &before).unwrap();
+    fs::remove_file(&reserved_file).unwrap();
+
+    let error = apply_linked_schematic(&netlist).unwrap_err();
+    assert!(error.to_string().contains("already in use"), "{error:#}");
+    assert_eq!(fs::read_to_string(&created.root_schematic).unwrap(), before);
+    assert_eq!(
+        fs::read_to_string(directory.join("sym-lib-table")).unwrap(),
+        user_table
+    );
+    assert_eq!(
+        fs::read_to_string(directory.join("manual.kicad_sym")).unwrap(),
+        manual_source
+    );
+    assert!(!reserved_file.exists());
+}
+
+#[test]
+fn apply_uses_effective_net_symbols_without_rewriting_root_defaults() {
+    for path_only in [true, false] {
+        let workspace = tempfile::tempdir().unwrap();
+        let directory = workspace.path().join("hardware");
+        let mut netlist = linked_fixture_from(&directory, "net_symbols.zen");
+        let module = netlist
+            .instances
+            .get_mut(netlist.root_ref.as_ref().unwrap())
+            .unwrap();
+        let Some(AttributeValue::Json(signature)) = module.attributes.get_mut("__signature") else {
+            panic!("missing root signature");
+        };
+        let ground = signature["parameters"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|parameter| parameter["name"] == "GROUND")
+            .unwrap();
+        let default_properties = ground["default_value"]["Net"]["properties"]
+            .as_object_mut()
+            .expect("root power default");
+        let source = default_properties["symbol_path"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let raw = default_properties.remove("__symbol_value").unwrap();
+        let version = default_properties[ATTR_SYMBOL_FORMAT_VERSION]
+            .as_f64()
+            .unwrap();
+        if path_only {
+            netlist
+                .symbols
+                .insert(source, raw.as_str().unwrap().to_owned());
+            // A path-only root default is still a hierarchical port in the
+            // existing planner. Linking must preserve that interpretation.
+            let planned = plan_reconciliation(None, &netlist, "NetSymbols.kicad_sch").unwrap_err();
+            let applied = apply_linked_schematic(&netlist).unwrap_err();
+            assert_eq!(applied.to_string(), planned.to_string());
+            assert!(!directory.join("zener-generated.kicad_sym").exists());
+            continue;
+        }
+        default_properties.insert("__symbol_value".into(), "(malformed".into());
+        let net = netlist.nets.get_mut("GROUND").unwrap();
+        net.properties
+            .insert("symbol_path".into(), AttributeValue::String(source));
+        net.properties.insert(
+            "__symbol_value".into(),
+            AttributeValue::String(raw.as_str().unwrap().to_owned()),
+        );
+        net.properties.insert(
+            ATTR_SYMBOL_FORMAT_VERSION.into(),
+            AttributeValue::Number(version),
+        );
+
+        let applied = apply_linked_schematic(&netlist).unwrap().unwrap();
+        let project = KicadProject::load(&applied.project_file).unwrap();
+        assert!(
+            inspect_schematic(&project.document, &netlist)
+                .unwrap()
+                .analysis
+                .is_equivalent()
+        );
+        assert!(project.document.pages[0].items.iter().any(|item| {
+            matches!(item, SchItem::Symbol(symbol) if symbol.field_value("Path").is_none()
+                && symbol.field_value("Value") == Some("GROUND")
+                && symbol.lib_id.starts_with("ZenerGenerated:"))
+        }));
+        assert!(!apply_linked_schematic(&netlist).unwrap().unwrap().changed);
+    }
+}
+
+#[test]
+fn apply_restores_the_library_entry_for_a_retained_power_symbol() {
+    let workspace = tempfile::tempdir().unwrap();
+    let directory = workspace.path().join("hardware");
+    let mut netlist = linked_fixture_from(&directory, "net_symbols.zen");
+    let applied = apply_linked_schematic(&netlist).unwrap().unwrap();
+    let project = KicadProject::load(&applied.project_file).unwrap();
+    let find_power = |project: &KicadProject| {
+        project.document.pages[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SchItem::Symbol(symbol)
+                    if symbol.field_value("Path").is_none()
+                        && symbol.field_value("Value") == Some("GROUND") =>
+                {
+                    Some(symbol.clone())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let power = find_power(&project);
+    let library_path = directory.join("zener-generated.kicad_sym");
+    let library_before = fs::read_to_string(&library_path).unwrap();
+
+    let module = &netlist.instances[netlist.root_ref.as_ref().unwrap()];
+    let Some(AttributeValue::Json(signature)) = module.attributes.get("__signature") else {
+        panic!("missing root signature");
+    };
+    let properties = signature["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|parameter| parameter["name"] == "GROUND")
+        .unwrap()["default_value"]["Net"]["properties"]
+        .as_object()
+        .unwrap();
+    let mut preference = pcb_sexpr::parse(properties["__symbol_value"].as_str().unwrap()).unwrap();
+    preference.as_list_mut().unwrap().push(
+        pcb_sexpr::parse(
+            r#"(property "Revision" "second" (at 0 0 0)
+            (effects (font (size 1 1)) (hide yes)))"#,
+        )
+        .unwrap(),
+    );
+    let ground = netlist.nets.get_mut("GROUND").unwrap();
+    ground.properties.insert(
+        "__symbol_value".into(),
+        AttributeValue::String(pcb_sexpr::formatter::format_tree(
+            &preference,
+            pcb_sexpr::formatter::FormatMode::Normal,
+        )),
+    );
+    ground.properties.insert(
+        "symbol_path".into(),
+        AttributeValue::String(properties["symbol_path"].as_str().unwrap().to_owned()),
+    );
+    ground.properties.insert(
+        ATTR_SYMBOL_FORMAT_VERSION.into(),
+        AttributeValue::Number(properties[ATTR_SYMBOL_FORMAT_VERSION].as_f64().unwrap()),
+    );
+
+    assert!(!apply_linked_schematic(&netlist).unwrap().unwrap().changed);
+    assert_eq!(fs::read_to_string(&library_path).unwrap(), library_before);
+    fs::remove_file(&library_path).unwrap();
+    assert!(apply_linked_schematic(&netlist).unwrap().unwrap().changed);
+    assert_eq!(fs::read_to_string(&library_path).unwrap(), library_before);
+    assert_eq!(
+        find_power(&KicadProject::load(&applied.project_file).unwrap()),
+        power
+    );
 }
 
 #[test]

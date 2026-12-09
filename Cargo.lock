@@ -3748,6 +3748,7 @@ name = "pcb-kicad-sch"
 version = "0.4.110"
 dependencies = [
  "anyhow",
+ "hex",
  "insta",
  "natord",
  "pcb-sch",
@@ -3757,6 +3758,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "uuid",
 ]

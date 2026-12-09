@@ -8,6 +8,7 @@ use crate::{
     LabelSpin, Point, Rotation, Symbol, SymbolDefinition,
     component_slots::{self, SYMBOL_PATH_ATTR, SYMBOL_VALUE_ATTR, validate_symbol_library_version},
     connectivity::named_connected_nets,
+    reconcile::SymbolLinker,
     symbol,
 };
 
@@ -23,9 +24,16 @@ pub struct NetSymbolSpec {
 }
 
 pub(crate) fn specs(netlist: &Schematic) -> Result<BTreeMap<String, NetSymbolSpec>> {
+    specs_with_symbol_links(netlist, &mut |definition, _| Ok(definition.clone()))
+}
+
+pub(crate) fn specs_with_symbol_links(
+    netlist: &Schematic,
+    link_symbol: &mut SymbolLinker<'_>,
+) -> Result<BTreeMap<String, NetSymbolSpec>> {
     definitions_by_net(netlist)?
         .into_iter()
-        .map(|(net_name, definition)| {
+        .map(|(net_name, (definition, source))| {
             let owner = format!("net '{net_name}'");
             let parsed = symbol::ParsedSymbolDefinition::parse(&definition)?;
             if parsed.power_scope().is_none() {
@@ -72,6 +80,11 @@ pub(crate) fn specs(netlist: &Schematic) -> Result<BTreeMap<String, NetSymbolSpe
                     definition.lib_id
                 );
             };
+            let definition = if definition.lib_id.contains(':') {
+                definition
+            } else {
+                link_symbol(&definition, source.as_deref())?
+            };
             Ok((
                 net_name,
                 NetSymbolSpec {
@@ -85,7 +98,9 @@ pub(crate) fn specs(netlist: &Schematic) -> Result<BTreeMap<String, NetSymbolSpe
         .collect()
 }
 
-fn definitions_by_net(netlist: &Schematic) -> Result<BTreeMap<String, SymbolDefinition>> {
+type NetSymbolDefinition = (SymbolDefinition, Option<String>);
+
+fn definitions_by_net(netlist: &Schematic) -> Result<BTreeMap<String, NetSymbolDefinition>> {
     let mut definitions = BTreeMap::new();
     for net in named_connected_nets(netlist) {
         let owner = format!("net '{}'", net.name);
@@ -178,28 +193,42 @@ fn definition_from_attributes(
     netlist: &Schematic,
     owner: &str,
     attributes: &HashMap<String, AttributeValue>,
-) -> Result<Option<SymbolDefinition>> {
+) -> Result<Option<NetSymbolDefinition>> {
     validate_symbol_library_version(owner, attributes)?;
-    component_slots::symbol_definition(netlist, owner, attributes)
+    let source = attributes
+        .get(SYMBOL_PATH_ATTR)
+        .and_then(AttributeValue::string)
+        .map(str::to_owned);
+    Ok(
+        component_slots::symbol_definition(netlist, owner, attributes)?
+            .map(|definition| (definition, source)),
+    )
 }
 
 fn insert_definition(
-    definitions: &mut BTreeMap<String, SymbolDefinition>,
+    definitions: &mut BTreeMap<String, NetSymbolDefinition>,
     net_name: &str,
-    definition: Option<SymbolDefinition>,
+    definition: Option<NetSymbolDefinition>,
 ) -> Result<()> {
-    let Some(definition) = definition else {
+    let Some((definition, source)) = definition else {
         return Ok(());
     };
-    match definitions.get(net_name) {
-        Some(existing) if existing != &definition => bail!(
+    match definitions.get_mut(net_name) {
+        Some((existing, _)) if existing != &definition => bail!(
             "net '{net_name}' has conflicting KiCad net symbol definitions '{}' and '{}'",
             existing.lib_id,
             definition.lib_id
         ),
+        // Equivalent fallback definitions can come from different sources. Keep
+        // provenance deterministic regardless of module iteration order.
+        Some((_, existing_source))
+            if source.is_some() && (existing_source.is_none() || source < *existing_source) =>
+        {
+            *existing_source = source;
+        }
         Some(_) => {}
         None => {
-            definitions.insert(net_name.to_string(), definition);
+            definitions.insert(net_name.to_string(), (definition, source));
         }
     }
     Ok(())

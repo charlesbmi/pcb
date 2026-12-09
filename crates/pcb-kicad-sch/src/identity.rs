@@ -9,7 +9,33 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use crate::model::Id;
+use pcb_sexpr::formatter::{FormatMode, format_tree};
+use sha2::{Digest, Sha256};
+
+use crate::model::{Id, SymbolDefinition};
+
+pub const GENERATED_SYMBOL_LIBRARY_NICKNAME: &str = "ZenerGenerated";
+
+/// A project-local identity for a bare evaluated symbol. Sourced component
+/// identities follow the source URI, and inline definitions follow their content.
+/// Power preferences follow their content so previously placed artwork remains valid.
+pub fn generated_symbol_lib_id(definition: &SymbolDefinition, source: Option<&str>) -> String {
+    let content = || format_tree(&definition.sexpr, FormatMode::Normal);
+    let mut identity = match source {
+        Some(uri) => format!("source\0{uri}\0{}", definition.lib_id),
+        None => format!("inline\0{}", content()),
+    };
+    if definition.sexpr.find_list("power").is_some() {
+        identity.push('\0');
+        identity.push_str(&content());
+    }
+    let digest = Sha256::digest(identity.as_bytes());
+    let suffix = hex::encode(&digest[..8]);
+    format!(
+        "{GENERATED_SYMBOL_LIBRARY_NICKNAME}:{}__{suffix}",
+        definition.lib_id
+    )
+}
 
 /// Logical page key of the root sheet, used to derive its deterministic UUID.
 pub(crate) const ROOT_PAGE_KEY: &str = "root";

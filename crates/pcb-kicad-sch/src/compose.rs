@@ -15,9 +15,12 @@ use crate::{
         PhysicalPinRef, PinVisibility, SymbolLocation, bus_aliases, bus_member_names,
         named_connected_nets, points_connect, reduce_with_provenance,
     },
-    deterministic_uuid, field_autoplace, hierarchy, net_symbols,
+    deterministic_uuid, field_autoplace, hierarchy,
+    identity::{GENERATED_SYMBOL_LIBRARY_NICKNAME, generated_symbol_lib_id},
+    net_symbols,
     placement::{GridPacker, GridPoint, GridRect, point_rect},
     project,
+    reconcile::SymbolLinker,
     repair::{
         ConnectivityRepairIntent, NetDriverKind, item_matches, plan_connectivity_repair_core,
         point_on_segment, remove_items,
@@ -44,6 +47,7 @@ pub(crate) fn reconcile_document(
     issue_selection: Option<&BTreeSet<SchematicIssueKey>>,
     placement_page_id: Option<&str>,
     inspection_before: Option<&ConnectivityInspection>,
+    link_symbol: &mut SymbolLinker<'_>,
 ) -> Result<(SchDocument, ConnectivityInspection)> {
     if issue_selection.is_some_and(BTreeSet::is_empty) {
         let document =
@@ -191,7 +195,7 @@ pub(crate) fn reconcile_document(
                 .with_context(|| format!("placement page '{page_id}' is absent"))
         })
         .transpose()?;
-    let net_symbol_specs = net_symbols::specs(netlist)?;
+    let net_symbol_specs = net_symbols::specs_with_symbol_links(netlist, link_symbol)?;
     for slot in &project_slots {
         let selected = selected_existing.get(slot);
         let page_index = if let Some(selected) = selected {
@@ -217,10 +221,35 @@ pub(crate) fn reconcile_document(
                     slot.component_path()
                 )
             })?;
+        let linked_definition = if definition.lib_id.contains(':') {
+            None
+        } else if let Some(linked) = equivalent_manual_definition(&document, selected, definition)?
+        {
+            Some(linked)
+        } else {
+            let source = instance
+                .attributes
+                .get(component_slots::SYMBOL_PATH_ATTR)
+                .and_then(pcb_sch::AttributeValue::string);
+            let mut linked = link_symbol(definition, source)?;
+            if linked.lib_id == definition.lib_id
+                && let Some(existing) = selected
+                && existing
+                    .symbol
+                    .lib_id
+                    .split_once(':')
+                    .map(|(nickname, _)| nickname)
+                    == Some(GENERATED_SYMBOL_LIBRARY_NICKNAME)
+                && existing.symbol.lib_id == generated_symbol_lib_id(definition, source)
+            {
+                linked = definition.renamed(&existing.symbol.lib_id)?;
+            }
+            Some(linked)
+        };
         project_component_slot(
             &mut document,
             netlist,
-            (instance, definition),
+            (instance, linked_definition.as_ref().unwrap_or(definition)),
             slot,
             selected,
             page_index,
@@ -446,6 +475,35 @@ fn repair_targets(
         remove_locations,
         connectivity: selected_connectivity,
     })
+}
+
+fn equivalent_manual_definition(
+    document: &SchDocument,
+    existing: Option<&ExistingSymbol>,
+    source: &SymbolDefinition,
+) -> Result<Option<SymbolDefinition>> {
+    let Some(existing) = existing else {
+        return Ok(None);
+    };
+    let Some((nickname, name)) = existing.symbol.lib_id.split_once(':') else {
+        return Ok(None);
+    };
+    if nickname.is_empty() || name != source.lib_id {
+        return Ok(None);
+    }
+    let Some(cached) = document.pages[existing.page_index]
+        .library
+        .definitions
+        .get(existing.symbol.library_key())
+    else {
+        return Ok(None);
+    };
+    let qualified = source.renamed(&existing.symbol.lib_id)?;
+    Ok(cached
+        .renamed(&qualified.lib_id)
+        .ok()
+        .filter(|cached| cached == &qualified)
+        .map(|_| qualified))
 }
 
 fn project_component_slot(
