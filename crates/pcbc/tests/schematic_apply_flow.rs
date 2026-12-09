@@ -816,6 +816,49 @@ fn creates_a_verified_project_and_then_makes_no_changes() {
     ));
 }
 
+
+#[test]
+fn apply_creates_portable_symbol_library_and_preserves_user_entries() {
+    let workspace = tempfile::tempdir().unwrap();
+    let directory = workspace.path().join("hardware");
+    fs::create_dir_all(&directory).unwrap();
+    let table = directory.join("sym-lib-table");
+    fs::write(&table, r#"(sym_lib_table (version 7)
+      (lib (name "User") (type "KiCad") (uri "${KIPRJMOD}/user.kicad_sym")
+           (options "") (descr "user-owned")))"#).unwrap();
+    let netlist = linked_fixture_from(&directory, "net_symbols.zen");
+    let created = apply_linked_schematic(&netlist).unwrap().unwrap();
+    let project = KicadProject::load(&created.project_file).unwrap();
+    let source = fs::read_to_string(directory.join("zener-generated.kicad_sym")).unwrap();
+    let library = pcb_sexpr::parse(&source).unwrap();
+    let table_before = fs::read_to_string(&table).unwrap();
+    assert!(table_before.contains("user-owned"));
+    assert!(table_before.contains("${KIPRJMOD}/zener-generated.kicad_sym"));
+    assert!(!table_before.contains(workspace.path().to_str().unwrap()));
+    let mut saw_power = false;
+    for page in &project.document.pages {
+        for item in &page.items {
+            let SchItem::Symbol(symbol) = item else { continue };
+            let name = symbol.lib_id.strip_prefix("ZenerGenerated:").unwrap();
+            saw_power |= symbol.field_value("Path").is_none();
+            let cached = &page.library.definitions[symbol.library_key()];
+            let entry = library.find_all_lists("symbol").into_iter()
+                .find(|items| items.get(1).and_then(Sexpr::as_atom) == Some(name)).unwrap();
+            assert_eq!(cached.renamed(name).unwrap().sexpr.as_ref(), &Sexpr::list(entry.to_vec()));
+        }
+    }
+    assert!(saw_power);
+    let repeated = apply_linked_schematic(&netlist).unwrap().unwrap();
+    assert!(!repeated.changed);
+    assert_eq!(fs::read_to_string(&table).unwrap(), table_before);
+    assert_eq!(fs::read_to_string(directory.join("zener-generated.kicad_sym")).unwrap(), source);
+
+    // A missing generated library is repaired even if the schematic is equivalent.
+    fs::remove_file(directory.join("zener-generated.kicad_sym")).unwrap();
+    assert!(apply_linked_schematic(&netlist).unwrap().unwrap().changed);
+    assert_eq!(fs::read_to_string(directory.join("zener-generated.kicad_sym")).unwrap(), source);
+}
+
 #[test]
 fn creates_and_reloads_requested_net_symbols() {
     let workspace = tempfile::tempdir().unwrap();

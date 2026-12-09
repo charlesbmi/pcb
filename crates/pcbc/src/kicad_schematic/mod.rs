@@ -20,6 +20,8 @@ use pcb_kicad_sch::{
 };
 
 mod project;
+mod symbol_library;
+use symbol_library::SymbolLibrary;
 
 pub use project::{KicadProject, read_project_file};
 use project::{declared_root_schematics, project_schematic_path, schematic_project_path};
@@ -47,6 +49,7 @@ pub fn apply_linked_schematic(netlist: &Schematic) -> Result<Option<SchematicApp
     };
     let name = schematic_name(netlist)?;
     let files = layout_utils::resolve_kicad_files(&directory, &name)?;
+    let (linked_netlist, library) = SymbolLibrary::prepare(netlist)?;
     let result = if files.kicad_pro.is_file() {
         // KiCad pairs a root schematic only with the same-stem project.
         let project_file = files.rename(files.name())?.kicad_pro;
@@ -55,18 +58,22 @@ pub fn apply_linked_schematic(netlist: &Schematic) -> Result<Option<SchematicApp
             .iter()
             .any(|root| root.is_file())
         {
-            apply_existing(KicadProject::load(&project_file)?, netlist)?
+            apply_existing(KicadProject::load(&project_file)?, &linked_netlist, &library)?
         } else {
-            initialize_project(project_file, &name, netlist)?
+            initialize_project(project_file, &name, &linked_netlist, &library)?
         }
     } else {
-        initialize_project(files.kicad_pro, &name, netlist)?
+        initialize_project(files.kicad_pro, &name, &linked_netlist, &library)?
     };
     layout_utils::write_footprint_library_table(&directory, netlist)?;
     Ok(Some(result))
 }
 
-fn apply_existing(mut project: KicadProject, netlist: &Schematic) -> Result<SchematicApplyResult> {
+fn apply_existing(
+    mut project: KicadProject,
+    netlist: &Schematic,
+    library: &SymbolLibrary,
+) -> Result<SchematicApplyResult> {
     let root_schematic = project
         .root_schematics
         .first()
@@ -144,6 +151,7 @@ fn apply_existing(mut project: KicadProject, netlist: &Schematic) -> Result<Sche
             });
         }
     }
+    writes.extend(library.pending_writes(&project.directory, &desired)?);
     let changed = !writes.is_empty();
     if changed {
         commit_and_verify(
@@ -208,6 +216,7 @@ fn initialize_project(
     project_file: PathBuf,
     schematic_name: &str,
     netlist: &Schematic,
+    library: &SymbolLibrary,
 ) -> Result<SchematicApplyResult> {
     let directory = project_file
         .parent()
@@ -273,6 +282,7 @@ fn initialize_project(
                 next: Some(page.to_kicad_sch()),
             }),
     );
+    writes.extend(library.pending_writes(&directory, &document)?);
     commit_and_verify(
         &writes,
         &project_file,
