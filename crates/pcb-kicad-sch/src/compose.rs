@@ -529,6 +529,30 @@ fn project_component_slot(
     }
 
     let previous = selected.map(|selected| &selected.symbol);
+    // An unqualified source definition has no KiCad library nickname. Keep an
+    // existing qualified identity only if its cached definition is identical
+    // after renaming; a matching symbol name alone is not enough.
+    let linked_definition = if let Some(selected) = selected
+        && !definition.lib_id.contains(':')
+        && let Some((nickname, name)) = selected.symbol.lib_id.split_once(':')
+        && !nickname.is_empty()
+        && name == definition.lib_id
+        && let Some(cached) = document.pages[selected.page_index]
+            .library
+            .definitions
+            .get(selected.symbol.library_key())
+    {
+        let qualified = definition.renamed(&selected.symbol.lib_id)?;
+        // An unusable native cache must not prevent applying the source symbol.
+        cached
+            .renamed(&qualified.lib_id)
+            .ok()
+            .filter(|cached| cached == &qualified)
+            .map(|_| qualified)
+    } else {
+        None
+    };
+    let definition = linked_definition.as_ref().unwrap_or(definition);
     let at = previous.map(|symbol| symbol.at).unwrap_or_default();
     let rotation = match previous {
         Some(symbol) => symbol.rotation,
