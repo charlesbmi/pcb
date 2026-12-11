@@ -793,6 +793,62 @@ fn replacing_a_modules_only_component_reuses_its_existing_sheet() {
 }
 
 #[test]
+#[ignore = "requires KiCad 10 CLI"]
+fn native_power_netlist_export_has_no_annotation_warning() {
+    let (_, document) = net_symbol_fixture();
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("NetSymbols.kicad_sch");
+    let output = directory.path().join("NetSymbols.net");
+    std::fs::write(&file, document.pages[0].to_kicad_sch()).unwrap();
+    let export = std::process::Command::new("kicad-cli")
+        .env("LC_ALL", "C")
+        .args(["sch", "export", "netlist", "--output"])
+        .arg(&output)
+        .arg(&file)
+        .output()
+        .unwrap();
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&export.stdout),
+        String::from_utf8_lossy(&export.stderr)
+    );
+    assert!(export.status.success(), "{log}");
+    assert!(!log.to_lowercase().contains("annotat"), "{log}");
+    let netlist = std::fs::read_to_string(output).unwrap();
+    assert!(netlist.contains("GROUND"));
+}
+
+#[test]
+fn power_annotations_survive_migration_and_resynchronization() {
+    let (netlist, document) = net_symbol_fixture();
+    let ground = net_symbol(&document, "GROUND");
+    assert_eq!(ground.reference(), Some("#PWR01"));
+    assert_eq!(ground.instances.len(), 1);
+    assert_eq!(ground.instances[0].reference.as_deref(), ground.reference());
+
+    let legacy = format!("#PWR{}", ground.id.replace('-', ""));
+    for (field, instance, expected) in [
+        (legacy.as_str(), legacy.as_str(), "#PWR01"),
+        ("#PWR047", legacy.as_str(), "#PWR047"),
+        (legacy.as_str(), "#PWR81", "#PWR81"),
+    ] {
+        let mut old = document.clone();
+        let symbol = net_symbol_mut(&mut old, "GROUND");
+        symbol.fields.get_mut("Reference").unwrap().value = field.into();
+        symbol.instances[0].reference = Some(instance.into());
+        let plan = plan_reconciliation(Some(&old), &netlist, "NetSymbols.kicad_sch").unwrap();
+        assert!(plan.inspection_after().analysis.is_equivalent());
+        let updated = plan.apply(Some(&old)).unwrap();
+        let symbol = net_symbol(&updated, "GROUND");
+        assert_eq!(symbol.id, ground.id);
+        assert_eq!(symbol.reference(), Some(expected));
+        assert_eq!(symbol.instances[0].reference.as_deref(), Some(expected));
+        let again = plan_reconciliation(Some(&updated), &netlist, "NetSymbols.kicad_sch").unwrap();
+        assert!(again.is_empty(), "{:#?}", again.edits());
+    }
+}
+
+#[test]
 fn initializes_and_semantically_adopts_net_symbols() {
     let (netlist, document) = net_symbol_fixture();
 
@@ -888,6 +944,11 @@ fn moved_net_symbol_does_not_block_a_missing_driver() {
         .collect::<Vec<_>>();
 
     assert_eq!(grounds.len(), 2);
+    let references = grounds
+        .iter()
+        .map(|s| s.reference().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(references, BTreeSet::from(["#PWR01", "#PWR02"]));
     assert!(
         grounds
             .iter()

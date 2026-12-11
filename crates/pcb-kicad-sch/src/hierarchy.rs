@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use pcb_sch::InstanceRef;
 
 use crate::{
-    SchDocument, SchItem, SchPage, SymbolInstance, SymbolSlotKey,
+    SchDocument, SchItem, SchPage, Symbol, SymbolInstance, SymbolSlotKey,
     connectivity::kicad::{PagesByFile, page_instances},
     deterministic_uuid,
     kicad::find_child,
@@ -321,6 +321,82 @@ fn path_depth(path: &str) -> usize {
     path.split('.').count()
 }
 
+fn power_reference_number(reference: &str) -> Option<u32> {
+    let suffix = reference.strip_prefix("#PWR")?;
+    if !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse().ok()
+}
+
+fn power_reference_counts(document: &SchDocument) -> BTreeMap<u32, usize> {
+    let mut used = BTreeMap::new();
+    for item in document.pages.iter().flat_map(|page| &page.items) {
+        let SchItem::Symbol(symbol) = item else {
+            continue;
+        };
+        let instances = symbol
+            .instances
+            .iter()
+            .filter_map(|i| i.reference.as_deref());
+        for number in symbol
+            .reference()
+            .into_iter()
+            .chain(instances)
+            .filter_map(power_reference_number)
+        {
+            *used.entry(number).or_default() += 1;
+        }
+    }
+    used
+}
+
+fn annotate_power_symbol(
+    symbol: &mut Symbol,
+    paths: &[String],
+    legacy: Option<&str>,
+    reserved: &BTreeMap<u32, usize>,
+    free: &mut impl Iterator<Item = String>,
+) {
+    let Some(field) = symbol.fields.get_mut("Reference") else {
+        return;
+    };
+    let pending = |value: &str| value == "#PWR?" || legacy == Some(value);
+    let mut field_available = if pending(&field.value) {
+        if let Some(existing) = symbol
+            .instances
+            .iter()
+            .filter(|instance| paths.contains(&instance.path))
+            .filter_map(|instance| instance.reference.as_deref())
+            .find(|reference| power_reference_number(reference).is_some())
+        {
+            field.value = existing.to_owned();
+            false
+        } else {
+            field.value = free.next().expect("power annotations exhausted");
+            true
+        }
+    } else {
+        // A field may seed an instance only if its number is unused by any
+        // other field or instance, including an alternate zero-padding.
+        power_reference_number(&field.value).is_some_and(|number| reserved.get(&number) == Some(&1))
+    };
+    for instance in symbol
+        .instances
+        .iter_mut()
+        .filter(|i| paths.contains(&i.path))
+    {
+        if instance.reference.as_deref().is_none_or(pending) {
+            instance.reference = Some(if field_available {
+                field_available = false;
+                field.value.clone()
+            } else {
+                free.next().expect("power annotations exhausted")
+            });
+        }
+    }
+}
+
 /// Fill in symbol annotations and sheet page numbers per sheet-instance path
 /// the way KiCad does on load: unnumbered sheets take the lowest unused page
 /// numbers in sheet-list order, and paths under this project's roots belong
@@ -328,7 +404,12 @@ fn path_depth(path: &str) -> usize {
 pub(crate) fn sync_instances(
     document: &mut SchDocument,
     slots: &BTreeSet<SymbolSlotKey>,
+    complete: bool,
 ) -> Result<()> {
+    let reserved_power = power_reference_counts(document);
+    let mut free_power = (1..)
+        .filter(|number| !reserved_power.contains_key(number))
+        .map(|number| format!("#PWR0{number}"));
     let project = document.project_name.clone();
     let instances = page_instances(document)?;
     let page_of = instances
@@ -454,6 +535,14 @@ pub(crate) fn sync_instances(
                         }
                         (None, None) => continue,
                     };
+                    // Migrate only the exact UUID-based reference emitted by
+                    // older generators, and only during full reconciliation.
+                    let legacy = (complete && slot.is_none() && reference.starts_with("#PWR"))
+                        .then(|| format!("#PWR{}", symbol.id.replace('-', "")));
+                    let numeric_power = slot.is_none()
+                        && (reference == "#PWR?"
+                            || legacy.as_deref() == Some(&reference)
+                            || power_reference_number(&reference).is_some());
                     for path in paths {
                         match symbol.instances.iter_mut().find(|i| &i.path == path) {
                             // Only managed annotations follow the Reference field.
@@ -466,7 +555,7 @@ pub(crate) fn sync_instances(
                             None => symbol.instances.push(SymbolInstance {
                                 project: project.to_string(),
                                 path: path.clone(),
-                                reference: Some(reference.clone()),
+                                reference: (!numeric_power).then(|| reference.clone()),
                                 unit: Some(symbol.unit),
                                 unsupported: Vec::new(),
                             }),
@@ -478,6 +567,15 @@ pub(crate) fn sync_instances(
                         }
                     }
                     symbol.instances.sort_by(|a, b| a.path.cmp(&b.path));
+                    if numeric_power {
+                        annotate_power_symbol(
+                            symbol,
+                            paths,
+                            legacy.as_deref(),
+                            &reserved_power,
+                            &mut free_power,
+                        );
+                    }
                 }
                 SchItem::Sheet(sheet) => {
                     for added in new_pages
@@ -573,6 +671,74 @@ mod tests {
             })
             .collect();
         page
+    }
+
+    #[test]
+    fn repeated_power_symbols_reserve_field_and_instance_numbers_across_pages() {
+        let fixture = include_str!("../test-data/kicad-10/resaved-child-sheet.kicad_sch");
+        let mut child = page("CHILD", &[]);
+        let mut power = SchDocument::from_kicad_sch(fixture)
+            .unwrap()
+            .pages
+            .remove(0)
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                SchItem::Symbol(s) if s.lib_id == "GND" => Some(s),
+                _ => None,
+            })
+            .unwrap();
+        let mut reserved = power.clone();
+        reserved.id = deterministic_uuid("reserved");
+        reserved.fields.get_mut("Reference").unwrap().value = "#PWR1".into();
+        reserved.instances[0].path = format!("/{}", page_id("ROOT"));
+        reserved.instances[0].reference = Some("#PWR002".into());
+        power.instances.clear();
+        child.items.push(SchItem::Symbol(power));
+        let mut root = page("ROOT", &["CHILD", "CHILD"]);
+        let SchItem::Sheet(second) = &mut root.items[1] else {
+            unreachable!()
+        };
+        second.id = sheet_id("SECOND");
+        root.items.push(SchItem::Symbol(reserved));
+        let mut document = SchDocument {
+            root_page_ids: vec![root.id.clone()],
+            pages: vec![child, root],
+            ..Default::default()
+        };
+        sync_instances(&mut document, &BTreeSet::new(), true).unwrap();
+        let SchItem::Symbol(symbol) = &document.pages[0].items[0] else {
+            unreachable!()
+        };
+        assert_eq!(symbol.reference(), Some("#PWR03"));
+        let references = symbol
+            .instances
+            .iter()
+            .map(|i| i.reference.as_deref().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(references, ["#PWR03", "#PWR04"]);
+        // Adding a path to an already annotated sheet must not copy its field.
+        let before = document.clone();
+        let SchItem::Symbol(symbol) = &mut document.pages[0].items[0] else {
+            unreachable!()
+        };
+        symbol.instances.pop();
+        sync_instances(&mut document, &BTreeSet::new(), true).unwrap();
+        assert_eq!(document, before);
+
+        // An instance that already owns the field's number may spell it
+        // differently. A newly added path must still receive another number.
+        let SchItem::Symbol(symbol) = &mut document.pages[0].items[0] else {
+            unreachable!()
+        };
+        symbol.instances[0].reference = Some("#PWR003".into());
+        symbol.instances.pop();
+        sync_instances(&mut document, &BTreeSet::new(), true).unwrap();
+        let SchItem::Symbol(symbol) = &document.pages[0].items[0] else {
+            unreachable!()
+        };
+        assert_eq!(symbol.instances[0].reference.as_deref(), Some("#PWR003"));
+        assert_eq!(symbol.instances[1].reference.as_deref(), Some("#PWR04"));
     }
 
     #[test]

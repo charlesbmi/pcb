@@ -365,7 +365,7 @@ pub(crate) fn reconcile_document(
         )?;
     }
 
-    hierarchy::sync_instances(&mut document, &project_slots)?;
+    hierarchy::sync_instances(&mut document, &project_slots, complete)?;
 
     // Cleanup is a whole-document concern; a scoped repair must not
     // touch pages outside its selection.
@@ -3730,14 +3730,11 @@ fn build_net_symbol(
     connection_point: Point,
 ) -> Result<Symbol> {
     let mut fields = spec.definition.default_fields()?;
-    let reference = format!(
-        "#PWR{}",
-        id.chars().filter(|c| *c != '-').collect::<String>()
-    );
+    // Number power symbols together once all sheet-instance paths are known.
     fields
         .entry("Reference".to_string())
-        .or_insert_with(|| SymbolField::new("Reference", &reference, Point::default()))
-        .value = reference.clone();
+        .or_insert_with(|| SymbolField::new("Reference", "#PWR?", Point::default()))
+        .value = "#PWR?".to_string();
     fields
         .entry("Value".to_string())
         .or_insert_with(|| SymbolField::new("Value", net_name, Point::default()))
